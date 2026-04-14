@@ -1,0 +1,413 @@
+#!/bin/bash
+# freecad-manage — manage FreeCAD AppImage installations
+#
+# Usage:
+#   freecad-manage [--no-desktop] [command]
+#
+# Commands:
+#   freecad-manage            interactive menu
+#   freecad-manage symlink    pick active weekly symlink
+#   freecad-manage weekly     download latest weekly build
+#   freecad-manage stable     download latest stable release
+#   freecad-manage list       list installed AppImages
+#   freecad-manage cleanup    remove old builds
+#
+# --no-desktop skips writing .desktop files.  This is also the default when
+# neither $DISPLAY nor $WAYLAND_DISPLAY is set.
+
+set -euo pipefail
+
+GITHUB_API="https://api.github.com/repos/FreeCAD/FreeCAD/releases"
+CURL_OPTS=(-s -H "User-Agent: freecad-manage" -H "Accept: application/vnd.github+json")
+ARCH="x86_64"
+
+# Write .desktop files only when a display is available, unless overridden
+if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    WRITE_DESKTOP=1
+else
+    WRITE_DESKTOP=0
+fi
+
+# Strip --no-desktop from args and set flag
+ARGS=()
+for arg in "$@"; do
+    if [ "$arg" = "--no-desktop" ]; then
+        WRITE_DESKTOP=0
+    else
+        ARGS+=("$arg")
+    fi
+done
+set -- "${ARGS[@]+"${ARGS[@]}"}"
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+
+die()  { echo "error: $*" >&2; exit 1; }
+info() { echo "  $*"; }
+
+require() {
+    for cmd in "$@"; do
+        command -v "$cmd" >/dev/null || die "'$cmd' not found — please install it"
+    done
+}
+
+# Print the basename of the target of a symlink, or "(none)" if broken/absent
+symlink_target() {
+    local link="$1"
+    if [ -L "$link" ] && [ -e "$link" ]; then
+        basename "$(readlink -f "$link")"
+    else
+        echo "(none)"
+    fi
+}
+
+# ── find a writable directory on $PATH ───────────────────────────────────────
+#
+# Prefers directories under $HOME; falls back to any writable $PATH entry.
+# Creates ~/.local/bin as a last resort and reminds the user to add it to PATH.
+
+find_appdir() {
+    local dir
+    local IFS=:
+    # Prefer writable dirs under $HOME
+    for dir in $PATH; do
+        [[ "$dir" == "$HOME"* ]] || continue
+        [ -d "$dir" ] && [ -w "$dir" ] && echo "$dir" && return
+    done
+    # Fall back to any writable entry
+    for dir in $PATH; do
+        [ -d "$dir" ] && [ -w "$dir" ] && echo "$dir" && return
+    done
+    # Last resort: create ~/.local/bin
+    local fallback="$HOME/.local/bin"
+    mkdir -p "$fallback"
+    echo "  note: created $fallback — ensure it is on your PATH" >&2
+    echo "$fallback"
+}
+
+APPDIR=$(find_appdir)
+WEEKLY_LINK="$APPDIR/freecad-weekly"
+STABLE_LINK="$APPDIR/freecad-stable"
+
+# ── list ─────────────────────────────────────────────────────────────────────
+
+cmd_list() {
+    local cur_weekly cur_stable
+    cur_weekly=$(symlink_target "$WEEKLY_LINK")
+    cur_stable=$(symlink_target "$STABLE_LINK")
+
+    echo ""
+    echo "AppImage directory: $APPDIR"
+    echo ""
+    echo "Weekly builds:"
+    local found=0
+    while IFS= read -r -d '' f; do
+        local name; name=$(basename "$f")
+        local tag=""
+        [ "$name" = "$cur_weekly" ] && tag=" <- freecad-weekly"
+        echo "    $name$tag"
+        found=1
+    done < <(find "$APPDIR" -maxdepth 1 -name 'FreeCAD_weekly-*-Linux-*.AppImage' -print0 | sort -z)
+    [ "$found" -eq 0 ] && echo "    (none)"
+
+    echo ""
+    echo "Stable releases:"
+    found=0
+    while IFS= read -r -d '' f; do
+        local name; name=$(basename "$f")
+        local tag=""
+        [ "$name" = "$cur_stable" ] && tag=" <- freecad-stable"
+        echo "    $name$tag"
+        found=1
+    done < <(find "$APPDIR" -maxdepth 1 -name 'FreeCAD_[0-9]*-Linux-*.AppImage' -print0 | sort -z)
+    [ "$found" -eq 0 ] && echo "    (none)"
+    echo ""
+}
+
+# ── symlink picker ────────────────────────────────────────────────────────────
+#
+# pick_symlink <glob> <symlink> <label> <desktop_fn>
+#   Generic picker: lists AppImages matching glob, lets user choose, updates symlink.
+
+pick_symlink() {
+    local glob="$1" link="$2" label="$3" desktop_fn="$4"
+    local cur; cur=$(symlink_target "$link")
+
+    mapfile -d '' -t images < <(
+        find "$APPDIR" -maxdepth 1 -name "$glob" -print0 | sort -rz
+    )
+
+    if [ ${#images[@]} -eq 0 ]; then
+        die "no $label AppImages found in $APPDIR — download one first"
+    fi
+
+    echo ""
+    echo "Available $label builds:"
+    local i
+    for i in "${!images[@]}"; do
+        local name; name=$(basename "${images[$i]}")
+        local tag=""
+        [ "$name" = "$cur" ] && tag=" (current)"
+        printf "  %2d) %s%s\n" "$((i+1))" "$name" "$tag"
+    done
+    echo ""
+
+    local choice
+    read -rp "Select number [1-${#images[@]}]: " choice
+    if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$choice" -lt 1 ] || [ "$choice" -gt "${#images[@]}" ]; then
+        die "invalid selection"
+    fi
+
+    local target="${images[$((choice-1))]}"
+    ln -sf "$target" "$link"
+    info "$(basename "$link") -> $(basename "$target")"
+    "$desktop_fn"
+}
+
+cmd_symlink()        { pick_symlink 'FreeCAD_weekly-*-Linux-*.AppImage' "$WEEKLY_LINK" "weekly" update_weekly_desktop; }
+cmd_stable_symlink() { pick_symlink 'FreeCAD_[0-9]*-Linux-*.AppImage'  "$STABLE_LINK" "stable" update_stable_desktop_from_link; }
+
+# Wrapper so update_stable_desktop can read the version from the current symlink target
+update_stable_desktop_from_link() { update_stable_desktop "$(basename "$(readlink -f "$STABLE_LINK")")"; }
+
+# ── download helpers ──────────────────────────────────────────────────────────
+
+# Fetch release JSON from GitHub API; filter to x86_64 AppImage assets.
+# Prints: <filename> <url>
+fetch_assets() {
+    local tag="$1"
+    require curl python3
+    local json; json=$(curl "${CURL_OPTS[@]}" "$GITHUB_API/tags/$tag")
+    [ -n "$json" ] || die "empty response from GitHub API for tag $tag"
+    echo "$json" | python3 -c '
+import sys, json
+data = json.load(sys.stdin)
+for a in data.get("assets", []):
+    n = a["name"]
+    if "Linux-x86_64" in n and n.endswith(".AppImage"):
+        print(n, a["browser_download_url"])
+'
+}
+
+# Fetch the latest release tag: weekly if prefix="weekly-", stable if prefix=""
+latest_tag() {
+    local prefix="$1"
+    require curl python3
+    local json; json=$(curl "${CURL_OPTS[@]}" "$GITHUB_API?per_page=20")
+    [ -n "$json" ] || die "empty response from GitHub API"
+    echo "$json" | python3 -c "
+import sys, json
+data = json.load(sys.stdin)
+for r in data:
+    tag = r['tag_name']
+    pre = r['prerelease']
+    if '$prefix' == 'weekly-' and tag.startswith('weekly-'):
+        print(tag); break
+    elif '$prefix' == '' and not pre and not tag.startswith('weekly-'):
+        print(tag); break
+"
+}
+
+download_appimage() {
+    local url="$1" dest="$2"
+    require curl
+    echo "  Downloading $(basename "$dest") ..."
+    curl -L --progress-bar -o "$dest.part" "$url"
+    mv "$dest.part" "$dest"
+    chmod +x "$dest"
+    info "saved to $dest"
+}
+
+# ── weekly download ───────────────────────────────────────────────────────────
+
+cmd_weekly() {
+    echo ""
+    echo "Checking latest weekly build ..."
+    local tag; tag=$(latest_tag "weekly-")
+    [ -n "$tag" ] || die "could not determine latest weekly tag"
+    info "latest: $tag"
+
+    local line; line=$(fetch_assets "$tag" | head -1)
+    [ -n "$line" ] || die "no x86_64 AppImage found for $tag"
+
+    local name url
+    name=$(echo "$line" | cut -d' ' -f1)
+    url=$(echo  "$line" | cut -d' ' -f2)
+
+    local dest="$APPDIR/$name"
+    if [ -e "$dest" ]; then
+        info "$name already present — skipping download"
+    else
+        download_appimage "$url" "$dest"
+    fi
+
+    echo ""
+    read -rp "  Set freecad-weekly -> $name? [Y/n] " yn
+    case "${yn:-Y}" in
+        [Yy]*|"")
+            ln -sf "$dest" "$WEEKLY_LINK"
+            info "freecad-weekly -> $name"
+            update_weekly_desktop
+            ;;
+    esac
+    echo ""
+}
+
+# ── stable download ───────────────────────────────────────────────────────────
+
+cmd_stable() {
+    echo ""
+    echo "Checking latest stable release ..."
+    local tag; tag=$(latest_tag "")
+    [ -n "$tag" ] || die "could not determine latest stable tag"
+    info "latest: $tag"
+
+    local line; line=$(fetch_assets "$tag" | head -1)
+    [ -n "$line" ] || die "no x86_64 AppImage found for $tag"
+
+    local name url
+    name=$(echo "$line" | cut -d' ' -f1)
+    url=$(echo  "$line" | cut -d' ' -f2)
+
+    local dest="$APPDIR/$name"
+    if [ -e "$dest" ]; then
+        info "$name already present — skipping download"
+    else
+        download_appimage "$url" "$dest"
+    fi
+
+    ln -sf "$dest" "$STABLE_LINK"
+    info "freecad-stable -> $name"
+    update_stable_desktop "$name"
+    echo ""
+}
+
+# ── desktop file maintenance ──────────────────────────────────────────────────
+
+DESKTOP_DIR="$HOME/.local/share/applications"
+
+update_weekly_desktop() {
+    [ "$WRITE_DESKTOP" -eq 1 ] || return 0
+    mkdir -p "$DESKTOP_DIR"
+    cat > "$DESKTOP_DIR/freecad-weekly.desktop" <<DESK
+[Desktop Entry]
+Type=Application
+Name=FreeCAD (Weekly)
+Exec=$WEEKLY_LINK %U
+Icon=freecad
+Categories=Graphics;Engineering;
+Terminal=false
+StartupNotify=false
+StartupWMClass=FreeCAD
+MimeType=application/x-extension-fcstd;model/step;model/stl;
+DESK
+    info "updated $DESKTOP_DIR/freecad-weekly.desktop"
+}
+
+update_stable_desktop() {
+    [ "$WRITE_DESKTOP" -eq 1 ] || return 0
+    local name="$1"
+    mkdir -p "$DESKTOP_DIR"
+    local ver; ver=$(echo "$name" | grep -oP '(?<=FreeCAD_)\d+\.\d+[.\d]*')
+    cat > "$DESKTOP_DIR/freecad-stable.desktop" <<DESK
+[Desktop Entry]
+Type=Application
+Name=FreeCAD ${ver} (Stable)
+Exec=$STABLE_LINK %U
+Icon=freecad
+Categories=Graphics;Engineering;
+Terminal=false
+StartupNotify=false
+StartupWMClass=FreeCAD
+MimeType=application/x-extension-fcstd;model/step;model/stl;
+DESK
+    info "updated $DESKTOP_DIR/freecad-stable.desktop"
+}
+
+# ── cleanup ───────────────────────────────────────────────────────────────────
+
+cmd_cleanup() {
+    echo ""
+
+    local keep_weekly=""
+    [ -L "$WEEKLY_LINK" ] && [ -e "$WEEKLY_LINK" ] && keep_weekly=$(readlink -f "$WEEKLY_LINK")
+
+    local keep_stable=""
+    [ -L "$STABLE_LINK" ] && [ -e "$STABLE_LINK" ] && keep_stable=$(readlink -f "$STABLE_LINK")
+
+    local removed=0
+    while IFS= read -r -d '' f; do
+        if [ "$f" = "$keep_weekly" ]; then
+            info "keep  $(basename "$f")  (active weekly)"
+        else
+            info "remove $(basename "$f")"
+            rm -f "$f"
+            removed=$((removed + 1))
+        fi
+    done < <(find "$APPDIR" -maxdepth 1 -name 'FreeCAD_weekly-*-Linux-*.AppImage' -print0 | sort -z)
+
+    # Stable: keep the symlink target; if no symlink, keep the most recent
+    local stables=()
+    while IFS= read -r -d '' f; do
+        stables+=("$f")
+    done < <(find "$APPDIR" -maxdepth 1 -name 'FreeCAD_[0-9]*-Linux-*.AppImage' -print0 | sort -z)
+
+    if [ ${#stables[@]} -gt 0 ]; then
+        [ -z "$keep_stable" ] && keep_stable="${stables[-1]}"
+        for f in "${stables[@]}"; do
+            if [ "$f" = "$keep_stable" ]; then
+                info "keep  $(basename "$f")  (active stable)"
+            else
+                info "remove $(basename "$f")"
+                rm -f "$f"
+                removed=$((removed + 1))
+            fi
+        done
+    fi
+
+    if [ "$removed" -eq 0 ]; then
+        info "nothing to remove"
+    else
+        info "$removed file(s) removed"
+    fi
+    echo ""
+}
+
+# ── main menu ─────────────────────────────────────────────────────────────────
+
+cmd_menu() {
+    while true; do
+        cmd_list
+        echo "Actions:"
+        echo "  1) Set active weekly symlink"
+        echo "  2) Set active stable symlink"
+        echo "  3) Download latest weekly build"
+        echo "  4) Download latest stable release"
+        echo "  5) Clean up old builds"
+        echo "  6) [Q]uit"
+        echo ""
+        read -rp "Choice [1-6]: " choice
+        echo ""
+        case "$choice" in
+            1) cmd_symlink        ;;
+            2) cmd_stable_symlink ;;
+            3) cmd_weekly         ;;
+            4) cmd_stable         ;;
+            5) cmd_cleanup        ;;
+            6|[Qq]) break         ;;
+            *) echo "  Invalid choice" ;;
+        esac
+    done
+}
+
+# ── dispatch ──────────────────────────────────────────────────────────────────
+
+case "${1:-menu}" in
+    menu)          cmd_menu          ;;
+    list)          cmd_list          ;;
+    symlink)       cmd_symlink       ;;
+    stable-symlink) cmd_stable_symlink ;;
+    weekly)        cmd_weekly        ;;
+    stable)        cmd_stable        ;;
+    cleanup)       cmd_cleanup       ;;
+    *) echo "Usage: freecad-manage [--no-desktop] [menu|list|symlink|stable-symlink|weekly|stable|cleanup]" >&2; exit 1 ;;
+esac
